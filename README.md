@@ -27,6 +27,14 @@
 
 ---
 
+## Version 2.1.4
+
+The Android app now includes animated screen entry, preloaded and resized artwork, system Back navigation, a redesigned control desk, offline speech models, camera and RGB/LED controllers, and an in-app privacy policy and software notices.
+
+Download the signed standalone APK from the [2.1.4 release](https://github.com/Marwane-Haddane/RoboControl-mobileApp/releases/tag/v2.1.4). The release also contains a Play upload bundle. The APK uses the project's upload key, so it cannot update older debug-signed installations in place. Export your projects before switching signing identities. Google Play installs use Play App Signing and may have a different signature.
+
+For source builds, clone with `git clone --recurse-submodules` or run `git submodule update --init` after cloning. See [the release checklist](docs/play-release-checklist.md) for remaining publication requirements and [Freenove's license](FREENOVE-LICENSE.txt) for upstream material. Review licensing before commercial distribution.
+
 ## RoboContol in one minute
 
 Every robot project ends up with its own throwaway remote: one app for the hexapod, another for the Bluetooth car, a serial terminal for debugging, something else for the lights. **RoboContol puts them in one Android app.** Choose what you want to control, connect with the matching transport, and get only the controls that make sense for that device.
@@ -49,7 +57,7 @@ Every robot project ends up with its own throwaway remote: one app for the hexap
 2. Open the downloaded file. If Android asks, allow your browser or file manager to **install unknown apps**, then go back and tap **Install**.
 3. Open RoboContol and pick a controller. To try it without hardware, tap **Connect a Bluetooth device → Show demo device**.
 
-This is a sideloaded APK, not a Google Play release. Release builds are **debug-signed** for direct installation and testing. Each release is built by [GitHub Actions](.github/workflows/android-release.yml) from the tagged source, and its SHA-256 is shown next to the download.
+The 2.1.4 APK is signed for standalone installation. The Play upload bundle is provided separately. GitHub Actions runs build checks without publishing signing credentials.
 
 ## The five controllers
 

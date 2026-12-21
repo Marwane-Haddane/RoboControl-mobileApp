@@ -1,4 +1,17 @@
 import { Order, validate } from "./protocol";
+import type { VoiceModelStatus, OfflineSpeechModel } from "../voice";
+
+export type DeviceResult = {
+  ok: boolean;
+  error?: string;
+  text?: string;
+  name?: string;
+  session?: number;
+  status?: VoiceModelStatus;
+  models?: OfflineSpeechModel[];
+  wifiOnly?: boolean;
+  devices?: { name: string; address: string }[];
+};
 export interface Transport {
   native: boolean;
   connect(host: string, port: number): Promise<void>;
@@ -12,7 +25,7 @@ declare global {
       id: number,
       result: { ok: boolean; data?: number[]; error?: string },
     ) => void;
-    __deviceResult?: (id: number, result: { ok: boolean; error?: string; text?: string; name?: string; devices?: { name: string; address: string }[] }) => void;
+    __deviceResult?: (id: number, result: DeviceResult) => void;
   }
 }
 export class DemoTransport implements Transport {

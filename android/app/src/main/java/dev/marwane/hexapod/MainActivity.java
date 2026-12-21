@@ -2,6 +2,8 @@ package dev.marwane.hexapod;
 
 import android.app.Activity;
 import android.Manifest;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.os.*;
 import android.graphics.Color;
 import android.content.Intent;
@@ -9,7 +11,6 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.net.*;
 import android.provider.Settings;
-import android.speech.RecognizerIntent;
 import android.bluetooth.*;
 import android.view.*;
 import android.webkit.*;
@@ -21,27 +22,40 @@ import java.net.Socket;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.UUID;
-import java.util.Locale;
 
 public final class MainActivity extends Activity {
     private WebView web;
+    private Runnable unregisterBack;
+    private boolean backPending;
+    private VoiceController speech;
+    private OfflineVoiceController offlineSpeech;
+    private ControllerNetwork controllers;
     private final RobotClient robot=new RobotClient();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private final ExecutorService serialWorker=Executors.newSingleThreadExecutor();
+    private final Handler mainHandler=new Handler(Looper.getMainLooper());
     private final AtomicInteger epoch=new AtomicInteger();
-    private volatile BluetoothSocket bluetoothSocket;
-    private volatile OutputStream bluetoothOutput;
+    private BluetoothSocket bluetoothSocket;
+    private int bluetoothSession;
     private volatile int pendingBluetoothListId=-1;
-    private volatile int pendingVoiceId=-1;
     private static final int REQUEST_BLUETOOTH_CONNECT=71;
-    private static final int REQUEST_VOICE=72;
     private static final UUID SPP_UUID=UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= 33) registerModernBack();
+        speech = new VoiceController(this, this::respondDevice);
+        offlineSpeech = new OfflineVoiceController(this, this::respondDevice, this::respondVoiceProgress);
+        controllers = new ControllerNetwork(MainActivity.this::wifiSocket, (id, result) -> {
+            String script = "window.__controllerResult && window.__controllerResult(" + id + "," + result + ")";
+            runOnUiThread(() -> { if (web != null) web.evaluateJavascript(script, null); });
+        });
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().setStatusBarColor(Color.rgb(4,27,39)); getWindow().setNavigationBarColor(Color.rgb(4,27,39));
-        FrameLayout root=new FrameLayout(this); root.setBackgroundColor(Color.rgb(4,27,39));
-        web=new WebView(this);web.setBackgroundColor(Color.rgb(4,27,39));
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        getWindow().setStatusBarColor(Color.WHITE); getWindow().setNavigationBarColor(Color.WHITE);
+        FrameLayout root=new FrameLayout(this); root.setBackgroundColor(Color.WHITE);
+        web=new WebView(this);
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true);web.setBackgroundColor(Color.WHITE);
         root.addView(web,new FrameLayout.LayoutParams(-1,-1));setContentView(root);
         root.setOnApplyWindowInsetsListener((v,insets)->{
             if(Build.VERSION.SDK_INT>=30) {android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(bars.left,bars.top,bars.right,bars.bottom);}
@@ -62,6 +76,32 @@ public final class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(),"HexapodNative");
         web.loadUrl("https://appassets.androidplatform.net/native.html");
     }
+    @android.annotation.TargetApi(33)
+    private void registerModernBack() {
+        android.window.OnBackInvokedCallback callback = this::handleAppBack;
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+        unregisterBack = () -> getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(callback);
+    }
+    // API 26–32 fallback. API 33+ uses the registered OnBackInvokedCallback.
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    @Override public void onBackPressed() { handleAppBack(); }
+    private void handleAppBack() {
+        if (backPending) return;
+        if (web == null) { leaveFromHome(); return; }
+        backPending = true;
+        web.evaluateJavascript("window.__robocontolBack ? window.__robocontolBack() : false", result -> {
+            backPending = false;
+            if (!"true".equals(result) && !isFinishing()) leaveFromHome();
+        });
+    }
+    private void leaveFromHome() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (!moveTaskToBack(true)) finish();
+        } else {
+            super.onBackPressed();
+        }
+    }
     private boolean isLocal(Uri uri){return "https".equals(uri.getScheme())&&"appassets.androidplatform.net".equals(uri.getHost());}
     private Socket wifiSocket() throws IOException {
         ConnectivityManager manager=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
@@ -75,6 +115,14 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void request(String raw) {
             try {
                 JSONObject request=new JSONObject(raw);int id=request.getInt("id");String action=request.getString("action");
+                if (action.startsWith("controller")) { controllers.request(action, id, request); return; }
+                if(action.equals("openDeveloperLinkedIn")) {
+                    runOnUiThread(() -> {
+                        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://ma.linkedin.com/in/marwane-haddane"))); }
+                        catch (android.content.ActivityNotFoundException ignored) { }
+                    });
+                    return;
+                }
                 if(action.equals("wifi")) {runOnUiThread(()->startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));return;}
                 if(action.equals("orientation")) {
                     boolean landscape="landscape".equals(request.optString("orientation","portrait"));
@@ -82,11 +130,16 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if(action.equals("bluetoothSettings")) {runOnUiThread(()->startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));return;}
-                if(action.equals("listen")) {startVoice(id,request.optString("locale","en-US"));return;}
+                if (action.startsWith("voice")) {
+                    runOnUiThread(() -> handleVoiceAction(action, id, request));
+                    return;
+                }
                 if(action.equals("bluetoothDevices")) {listBluetoothDevices(id);return;}
                 if(action.equals("connectBluetooth")) {connectBluetooth(id,request.getString("address"));return;}
                 if(action.equals("disconnectBluetooth")) {closeBluetooth();respondDevice(id,true,null,null);return;}
-                if(action.equals("sendText")) {sendBluetoothText(id,request.getString("text"),request.optBoolean("newline",false));return;}
+                if(action.equals("sendText")) {sendBluetoothText(id,request.getInt("session"),request.getString("text"));return;}
+                if(action.equals("copyProject")) {copyText(id,request.getString("text"),"RoboContol project",24000);return;}
+                if(action.equals("copyCode")) {copyText(id,request.getString("text"),"RoboContol example code",256000);return;}
                 if(action.equals("disconnect")){epoch.incrementAndGet();robot.close();respond(id,new int[0],null);return;}
                 final int token=action.equals("connect")?epoch.incrementAndGet():epoch.get();
                 if(action.equals("connect"))robot.close();
@@ -113,7 +166,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT},REQUEST_BLUETOOTH_CONNECT));
             return;
         }
-        worker.execute(()->{
+        serialWorker.execute(()->{
             try {
                 BluetoothAdapter adapter=BluetoothAdapter.getDefaultAdapter();
                 if(adapter==null)throw new IOException("This phone does not have Bluetooth");
@@ -125,83 +178,175 @@ public final class MainActivity extends Activity {
             } catch(Exception error) {respondDevice(id,false,message(error),null);}
         });
     }
-    private void connectBluetooth(int id,String address) {
-        if(Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED) {
-            respondDevice(id,false,"Allow Nearby devices access, then refresh and connect again.",null);return;
+    private void connectBluetooth(int id, String address) {
+        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            respondDevice(id, false, "Allow Nearby devices access, then refresh and connect again.", null);
+            return;
         }
-        worker.execute(()->{
-            BluetoothSocket candidate=null;
+        synchronized (this) {
+            closeBluetooth();
+            bluetoothSession = id;
+        }
+        serialWorker.execute(() -> {
+            BluetoothSocket candidate = null;
             try {
-                closeBluetooth();
-                BluetoothAdapter adapter=BluetoothAdapter.getDefaultAdapter();
-                if(adapter==null)throw new IOException("This phone does not have Bluetooth");
-                BluetoothDevice device=adapter.getRemoteDevice(address);
-                candidate=device.createRfcommSocketToServiceRecord(SPP_UUID);
-                candidate.connect();
-                bluetoothSocket=candidate;bluetoothOutput=candidate.getOutputStream();
-                startBluetoothReader(candidate);
-                JSONObject extra=new JSONObject();extra.put("name",device.getName()==null?"Bluetooth device":device.getName());
-                respondDevice(id,true,null,extra);
-            } catch(Exception error) {if(candidate!=null)try{candidate.close();}catch(IOException ignored){}respondDevice(id,false,"Could not connect. Confirm this is a paired Bluetooth Serial (SPP) device.",null);}
-        });
-    }
-    private void startBluetoothReader(BluetoothSocket socket) {
-        Thread reader=new Thread(()->{
-            try(BufferedReader input=new BufferedReader(new InputStreamReader(socket.getInputStream(),java.nio.charset.StandardCharsets.UTF_8))) {
-                String line;
-                while((line=input.readLine())!=null && socket==bluetoothSocket) {
-                    JSONObject extra=new JSONObject();extra.put("text",line);respondRawDevice(-5,extra);
+                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                if (adapter == null || !adapter.isEnabled()) throw new IOException("Turn on Bluetooth first.");
+                BluetoothDevice device = adapter.getRemoteDevice(address);
+                if (device.getBondState() != BluetoothDevice.BOND_BONDED) throw new IOException("Pair this device in Android Bluetooth settings first.");
+                String name = device.getName();
+                candidate = device.createRfcommSocketToServiceRecord(SPP_UUID);
+                synchronized (this) {
+                    if (bluetoothSession != id) { closeSocket(candidate); return; }
+                    bluetoothSocket = candidate;
                 }
-            } catch(Exception ignored) { /* The peer may close the serial link at any time. */ }
-        },"BluetoothSerialReader");
-        reader.setDaemon(true);reader.start();
-    }
-    private void sendBluetoothText(int id,String text,boolean newline) {
-        worker.execute(()->{
-            try {
-                OutputStream output=bluetoothOutput;
-                if(output==null || bluetoothSocket==null || !bluetoothSocket.isConnected())throw new IOException("Connect a Bluetooth serial device first");
-                output.write((text+(newline?"\n":"")).getBytes(java.nio.charset.StandardCharsets.UTF_8));output.flush();
-                if(id!=0)respondDevice(id,true,null,null);
-            } catch(Exception error) {if(id!=0)respondDevice(id,false,error.getMessage()==null?"Command could not be sent":error.getMessage(),null);}
+                BluetoothSocket connecting = candidate;
+                Runnable timeout = () -> closeSocket(connecting);
+                mainHandler.postDelayed(timeout, 12000);
+                try { candidate.connect(); }
+                finally { mainHandler.removeCallbacks(timeout); }
+                JSONObject extra = new JSONObject();
+                extra.put("name", name == null ? "Bluetooth serial" : name);
+                synchronized (this) {
+                    if (bluetoothSession != id) return;
+                    respondDevice(id, true, null, extra);
+                    startBluetoothReader(candidate, id);
+                }
+            } catch (Exception error) {
+                closeSocket(candidate);
+                synchronized (this) {
+                    if (bluetoothSession != id) return;
+                    closeBluetooth();
+                    String reason = candidate == null && error.getMessage() != null ? error.getMessage()
+                        : "Connection failed. Check the paired device is nearby and supports Bluetooth Classic SPP.";
+                    respondDevice(id, false, reason, null);
+                }
+            }
         });
+    }
+    private void startBluetoothReader(BluetoothSocket socket, int session) {
+        Thread reader = new Thread(() -> {
+            try (Reader input = new InputStreamReader(socket.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)) {
+                char[] buffer = new char[512];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    synchronized (this) {
+                        if (bluetoothSession != session || bluetoothSocket != socket) return;
+                    }
+                    JSONObject extra = new JSONObject();
+                    extra.put("session", session);
+                    extra.put("text", new String(buffer, 0, count));
+                    respondDevice(-5, true, null, extra);
+                }
+            } catch (IOException | JSONException ignored) {
+                // A serial link can close without a final message.
+            } finally {
+                reportBluetoothClosed(socket, session);
+            }
+        }, "BluetoothSerialReader");
+        reader.setDaemon(true);
+        reader.start();
+    }
+    private void sendBluetoothText(int id, int session, String text) {
+        if (text.length() > 514) { respondDevice(id, false, "Command is too long.", null); return; }
+        serialWorker.execute(() -> {
+            BluetoothSocket socket;
+            synchronized (this) {
+                if (bluetoothSession != session || bluetoothSocket == null) {
+                    respondDevice(id, false, "Connect a Bluetooth serial device first.", null);
+                    return;
+                }
+                socket = bluetoothSocket;
+            }
+            try {
+                OutputStream output = socket.getOutputStream();
+                output.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                output.flush();
+                respondDevice(id, true, null, null);
+            } catch (IOException error) {
+                respondDevice(id, false, "Command could not be written to the serial link.", null);
+                reportBluetoothClosed(socket, session);
+            }
+        });
+    }
+    private synchronized void reportBluetoothClosed(BluetoothSocket socket, int session) {
+        if (bluetoothSocket != socket || bluetoothSession != session) return;
+        closeBluetooth();
+        JSONObject extra = new JSONObject();
+        try { extra.put("session", session); } catch (JSONException ignored) { return; }
+        respondDevice(-6, false, "Bluetooth connection lost. Reconnect before sending commands.", extra);
     }
     private synchronized void closeBluetooth() {
-        OutputStream output=bluetoothOutput;BluetoothSocket socket=bluetoothSocket;bluetoothOutput=null;bluetoothSocket=null;
-        if(output!=null)try{output.close();}catch(IOException ignored){}
-        if(socket!=null)try{socket.close();}catch(IOException ignored){}
+        BluetoothSocket socket = bluetoothSocket;
+        bluetoothSocket = null;
+        bluetoothSession = 0;
+        closeSocket(socket);
     }
-    private void startVoice(int id,String locale) {
-        runOnUiThread(()->{
+    private void closeSocket(BluetoothSocket socket) {
+        if (socket != null) try { socket.close(); } catch (IOException ignored) {}
+    }
+    private void copyText(int id, String text, String label, int maxLength) {
+        runOnUiThread(() -> {
             try {
-                Intent intent=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,locale);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,locale);
-                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
-                intent.putExtra(RecognizerIntent.EXTRA_PROMPT,"Speak a device command");
-                pendingVoiceId=id;startActivityForResult(intent,REQUEST_VOICE);
-            } catch(Exception error) {respondDevice(id,false,"Install or enable a speech recognition service on Android.",null);}
+                ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                if (clipboard == null || text.length() > maxLength) { respondDevice(id, false, null, null); return; }
+                clipboard.setPrimaryClip(ClipData.newPlainText(label, text));
+                respondDevice(id, true, null, null);
+            } catch (RuntimeException error) {
+                respondDevice(id, false, null, null);
+            }
         });
+    }
+    private void handleVoiceAction(String action, int id, JSONObject request) {
+        String locale = request.optString("locale", "en-US");
+        switch (action) {
+            case "voiceListen":
+                String provider=request.optString("provider", request.optBoolean("offline") ? "offline" : "system");
+                if (offlineSpeech.busy()) { respondDevice(id,false,"Finish the current offline speech session first.",null); break; }
+                if (provider.startsWith("whisper-") || provider.startsWith("vosk-")) {
+                    if (speech.busy()) respondDevice(id,false,"Finish the current speech session first.",null);
+                    else offlineSpeech.listen(id,provider,locale);
+                }
+                else speech.listen(id,locale,provider.equals("offline"));
+                break;
+            case "voiceCancel": speech.cancel(request.optInt("session")); offlineSpeech.cancel(request.optInt("session")); break;
+            case "voiceStopRecording": offlineSpeech.stopRecording(id); break;
+            case "voiceModels":
+            case "voiceInstallModel":
+            case "voiceRemoveModel":
+            case "voiceSetDownloadPolicy":
+            case "voiceCancelDownload": offlineSpeech.modelAction(action,id,request.optString("model"),request.optBoolean("wifiOnly",true)); break;
+            case "voiceModel": speech.modelStatus(id, locale); break;
+            case "voiceDownload": speech.downloadModel(id, locale); break;
+            case "voiceSettings": speech.openSettings(id, request.optBoolean("voices")); break;
+            case "voiceSpeak":
+                if (offlineSpeech.busy()) respondDevice(id,false,"Finish recognition before playing speech.",null);
+                else speech.speak(id,locale,request.optString("text"));
+                break;
+            default: respondDevice(id, false, "Unknown voice action.", null);
+        }
     }
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
-        if(requestCode==REQUEST_VOICE) {
-            int id=pendingVoiceId;pendingVoiceId=-1;
-            if(resultCode==RESULT_OK && data!=null) {
-                java.util.ArrayList<String> results=data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                if(results!=null&&!results.isEmpty()){JSONObject extra=new JSONObject();try{extra.put("text",results.get(0));}catch(JSONException ignored){}respondDevice(id,true,null,extra);return;}
-            }
-            respondDevice(id,false,"No speech was recognized.",null);
-        }
+        if (requestCode == VoiceController.SYSTEM_RECOGNITION) speech.systemResult(resultCode, data);
     }
     @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] grantResults) {
         super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+        if (requestCode == VoiceController.MICROPHONE_PERMISSION) {
+            speech.microphonePermissionResult(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED);
+        }
+        if (requestCode == OfflineVoiceController.MICROPHONE_PERMISSION) {
+            offlineSpeech.microphonePermissionResult(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED);
+        }
         if(requestCode==REQUEST_BLUETOOTH_CONNECT) {
             int id=pendingBluetoothListId;pendingBluetoothListId=-1;
             if(grantResults.length>0&&grantResults[0]==PackageManager.PERMISSION_GRANTED)listBluetoothDevices(id);
             else respondDevice(id,false,"Nearby devices permission is needed to list paired Bluetooth devices.",null);
         }
+    }
+    private void respondVoiceProgress(int id, String phase) {
+        String script="window.dispatchEvent(new CustomEvent('voice-progress',{detail:{id:"+id+",phase:"+JSONObject.quote(phase)+"}}))";
+        runOnUiThread(() -> { if (web!=null) web.evaluateJavascript(script,null); });
     }
     private void respondDevice(int id,boolean ok,String error,JSONObject extra) {
         try {JSONObject result=new JSONObject();result.put("ok",ok);if(error!=null)result.put("error",error);if(extra!=null){java.util.Iterator<String> keys=extra.keys();while(keys.hasNext()){String key=keys.next();result.put(key,extra.get(key));}}respondRawDevice(id,result);}catch(Exception ignored){}
@@ -211,8 +356,12 @@ public final class MainActivity extends Activity {
         runOnUiThread(()->{if(web!=null)web.evaluateJavascript(script,null);});
     }
     private String message(Exception error) {
-        if(error instanceof java.net.SocketTimeoutException)return "Robot did not respond. Check its power and Wi-Fi, then reconnect.";
-        if(error instanceof java.net.ConnectException)return "Cannot reach the robot. Join Freenove Hexapod Robot Wi-Fi and retry.";
+        if (error instanceof java.net.SocketTimeoutException) {
+            return "Robot did not respond. Check its power and Wi-Fi, then reconnect.";
+        }
+        if (error instanceof java.net.ConnectException) {
+            return "Cannot reach the robot. Join Freenove Hexapod Robot Wi-Fi and retry.";
+        }
         return error.getMessage()!=null?error.getMessage():"Connection lost. Reconnect before moving.";
     }
     private void respond(int id,int[] values,String error) {
@@ -223,6 +372,6 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{if(web!=null)web.evaluateJavascript(script,null);});
         } catch(JSONException ignored){}
     }
-    @Override protected void onPause(){epoch.incrementAndGet();robot.close();if(web!=null)web.evaluateJavascript("window.dispatchEvent(new Event('hexapod-background'))",null);super.onPause();}
-    @Override protected void onDestroy(){epoch.incrementAndGet();robot.close();closeBluetooth();worker.shutdownNow();if(web!=null){web.removeJavascriptInterface("HexapodNative");web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onPause(){controllers.pause();speech.pause();offlineSpeech.pause();epoch.incrementAndGet();robot.close();if(web!=null)web.evaluateJavascript("window.dispatchEvent(new Event('hexapod-background'))",null);super.onPause();}
+    @Override protected void onDestroy(){if(unregisterBack!=null){unregisterBack.run();unregisterBack=null;}controllers.destroy();speech.destroy();offlineSpeech.destroy();epoch.incrementAndGet();robot.close();closeBluetooth();serialWorker.shutdownNow();worker.shutdownNow();if(web!=null){web.removeJavascriptInterface("HexapodNative");web.destroy();web=null;}super.onDestroy();}
 }

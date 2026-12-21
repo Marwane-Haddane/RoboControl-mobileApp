@@ -14,7 +14,47 @@ import {
 import { RobotEngine } from "../src/robot/engine";
 import type { Transport } from "../src/robot/transport";
 import { rigPose, RIG_FEET } from "../src/robot/rig";
+import { createProject, exportProject, importProject, loadProjects, projectsKey, maxSmartButtons, parseSmartBindings } from "../src/projects";
+import { previewVoiceCommand } from "../src/voice";
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+test("serial project mappings stay independent and imports omit paired devices", () => {
+  const lab = createProject("Bench LED", "led");
+  const car = createProject("Rover", "car");
+  lab.deviceAddress = "12:34:56:78:9A:BC";
+  lab.carBindings[0].command = "LAB";
+  assert.equal(car.carBindings[0].command, "O");
+  assert.equal(lab.smartBindings[0].command, "LED ON");
+  assert.equal(lab.lineEnding, "lf");
+  assert.equal(car.lineEnding, "none");
+  const stored = [lab, null, car, car];
+  assert.deepEqual(loadProjects({ getItem: (key) => key === projectsKey ? JSON.stringify(stored) : null }), [lab, car]);
+  const shared = exportProject(lab);
+  assert.ok(!shared.includes(lab.deviceAddress));
+  const imported = importProject(shared);
+  assert.ok(imported);
+  assert.notEqual(imported.id, lab.id);
+  assert.equal(imported.deviceAddress, "");
+  assert.deepEqual(imported.carBindings, lab.carBindings);
+  assert.equal(importProject(shared.replace('"lf"', '"unsupported"')), undefined);
+});
+test("smart panels preserve variable counts across storage and sharing with bounded validation", () => {
+  for (const count of [1, 6, 9, maxSmartButtons]) {
+    const panel = createProject("Panel", "blank");
+    panel.smartBindings = Array.from({ length: count }, (_, i) => ({ label: `Relay ${i + 1}`, command: `RELAY ${i + 1}` }));
+    assert.deepEqual(loadProjects({ getItem: () => JSON.stringify([panel]) })[0].smartBindings, panel.smartBindings);
+    assert.deepEqual(importProject(exportProject(panel))?.smartBindings, panel.smartBindings);
+    assert.deepEqual(parseSmartBindings(panel.smartBindings), panel.smartBindings);
+  }
+  for (const count of [0, maxSmartButtons + 1]) {
+    const panel = createProject("Invalid panel", "blank");
+    panel.smartBindings = Array.from({ length: count }, () => ({ label: "Key", command: "ON" }));
+    assert.equal(importProject(exportProject(panel)), undefined);
+    assert.deepEqual(loadProjects({ getItem: () => JSON.stringify([panel]) }), []);
+  }
+  assert.equal(parseSmartBindings([{ label: "Key", command: 42 }]), undefined);
+});
+
 test("packets match Freenove binary framing and signed offset encoding", () => {
   assert.deepEqual([...frame([Order.Forward])], [128, 80, 129]);
   assert.deepEqual(crawl(0, 42, 0), [110, 64, 106, 64]);
@@ -25,6 +65,19 @@ test("packets match Freenove binary framing and signed offset encoding", () => {
   assert.equal(voltageFrom([11, 6, 5]), 7.73);
   assert.throws(() => frame([20, 8, 1]));
   assert.throws(() => frame([110, 128, 64, 64]));
+});
+test("voice preview resolves project labels and shows the exact UTF-8 payload", () => {
+  const bindings = [{ label: "État LED", command: "STATUS" }];
+  assert.deepEqual(previewVoiceCommand("  état   LED? ", bindings, "crlf"), {
+    kind: "packet", command: "STATUS", mapped: true, literal: '"STATUS\\r\\n"', bytes: 8,
+  });
+  assert.deepEqual(previewVoiceCommand("حالة", [], "lf"), {
+    kind: "packet", command: "حالة", mapped: false, literal: '"حالة\\n"', bytes: 9,
+  });
+  assert.equal(previewVoiceCommand("   ", bindings, "lf"), undefined);
+  assert.equal(previewVoiceCommand("ON\nOFF", bindings, "lf"), undefined);
+  assert.deepEqual(previewVoiceCommand("État LED", [...bindings, { label: "ETAT LED", command: "RESET" }], "lf"),
+    { kind: "ambiguous" });
 });
 test("body touch diagram maps screen directions to the original firmware axes", () => {
   assert.deepEqual(bodyAxesFromPad("move", 1, -1, 12), [-30, 30, 12]);
